@@ -5,7 +5,7 @@ import "testing"
 // canonical returns the smallest of the 8 equivalent orientations.
 func canonical(bf BoardField) string {
 	var min string
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		var t BoardField
 		for x := range bf {
 			for y := range bf[x] {
@@ -29,7 +29,7 @@ func TestAllSolutions(t *testing.T) {
 	ch := make(chan *BoardField, 1024)
 	go newSolver(pieces, ch).solve(4)
 	seen := make(map[string]bool)
-	for bf := <-ch; bf != nil; bf = <-ch {
+	for bf := range ch {
 		seen[canonical(*bf)] = true
 		// every piece must be there in one of its orientations
 		for i := range pieces {

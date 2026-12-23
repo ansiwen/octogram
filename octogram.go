@@ -2,19 +2,20 @@ package main
 
 import (
 	"bufio"
-	"bytes"
+	"cmp"
 	"flag"
 	"fmt"
 	"math/bits"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
 var stopcount = flag.Int("c", 0, "stop after that many solutions")
-var numberofcpus = flag.Int("j", runtime.NumCPU(), "how many CPU cores to be used")
+var numberofcpus = flag.Int("j", runtime.GOMAXPROCS(0), "how many solvers run in parallel")
 
 const kPieceMaxSize = 5
 const kBoardHeight = 8
@@ -96,19 +97,10 @@ type position struct {
 
 type positions []position
 
-func (p positions) Len() int {
-	return len(p)
-}
-
-func (p positions) Swap(i, j int) {
-	p[i], p[j] = p[j], p[i]
-}
-
-func (p positions) Less(i, j int) bool {
-	if p[i].x < p[j].x || (p[i].x == p[j].x && p[i].y < p[j].y) {
-		return true
-	}
-	return false
+func (p positions) sort() {
+	slices.SortFunc(p, func(a, b position) int {
+		return cmp.Or(cmp.Compare(a.x, b.x), cmp.Compare(a.y, b.y))
+	})
 }
 
 // /////////////////////////////
@@ -120,7 +112,7 @@ type orientedPiece struct {
 }
 
 func (op orientedPiece) String() string {
-	var result bytes.Buffer
+	var result strings.Builder
 	f := make([][]rune, op.h+2)
 	for i := range f {
 		f[i] = make([]rune, op.w+2)
@@ -135,7 +127,7 @@ func (op orientedPiece) String() string {
 	for _, l := range f {
 		for _, c := range l {
 			if c != 0 {
-				result.WriteString(fmt.Sprintf("%c ", c))
+				fmt.Fprintf(&result, "%c ", c)
 			} else {
 				result.WriteString("  ")
 			}
@@ -172,14 +164,14 @@ func newOrientedPiece(p pieceField) orientedPiece {
 		op.body[i] = k
 		i++
 	}
-	sort.Sort(op.body)
+	op.body.sort()
 	for k := range border_map {
 		_, is_body := body_map[k]
 		if !is_body {
 			op.border = append(op.border, k)
 		}
 	}
-	sort.Sort(op.border)
+	op.border.sort()
 	return op
 }
 
@@ -203,11 +195,11 @@ func (op *orientedPiece) rotate() orientedPiece {
 	for i := range op.body {
 		rotated.body = append(rotated.body, position{x: op.w - 1 - op.body[i].y, y: op.body[i].x})
 	}
-	sort.Sort(rotated.body)
+	rotated.body.sort()
 	for i := range op.border {
 		rotated.border = append(rotated.border, position{x: op.w - 1 - op.border[i].y, y: op.border[i].x})
 	}
-	sort.Sort(rotated.border)
+	rotated.border.sort()
 	return rotated
 }
 
@@ -218,11 +210,11 @@ func (op *orientedPiece) mirror() orientedPiece {
 	for i := range op.body {
 		mirrored.body = append(mirrored.body, position{x: op.body[i].y, y: op.body[i].x})
 	}
-	sort.Sort(mirrored.body)
+	mirrored.body.sort()
 	for i := range op.border {
 		mirrored.border = append(mirrored.border, position{x: op.border[i].y, y: op.border[i].x})
 	}
-	sort.Sort(mirrored.border)
+	mirrored.border.sort()
 	return mirrored
 }
 
@@ -289,7 +281,7 @@ type BoardField [kBoardHeight][kBoardWidth]pieceID
 
 // String returns the game board as a string.
 func (bf *BoardField) String() string {
-	var buf bytes.Buffer
+	var buf strings.Builder
 	for x := range bf {
 		for y := range bf[x] {
 			c := "  "
@@ -532,7 +524,7 @@ func (st *search) boardField() *BoardField {
 	return &bf
 }
 
-// solve sends all solutions to the channel, and nil when it is done.
+// solve sends all solutions to the channel, and closes it when it is done.
 func (s *solver) solve(workers int) {
 	// Every solution has 8 equivalent orientations. They are skipped by keeping
 	// the center of the plus in one eighth of the board. On the diagonal two
@@ -554,10 +546,8 @@ func (s *solver) solve(workers int) {
 	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for {
 				n := int(next.Add(1)) - 1
 				if n >= len(tasks) {
@@ -566,10 +556,10 @@ func (s *solver) solve(workers int) {
 				t := tasks[n]
 				s.fill(&t, t.board, t.used, kCutSquare, 0, nil)
 			}
-		}()
+		})
 	}
 	wg.Wait()
-	s.ch <- nil
+	close(s.ch)
 }
 
 // /////////////////////////////
@@ -585,19 +575,18 @@ func newPieces() *[kNumberOfPieces]piece {
 
 func main() {
 	flag.Parse()
-	runtime.GOMAXPROCS(*numberofcpus)
+	if *numberofcpus < 1 {
+		fmt.Fprintln(os.Stderr, "-j must be at least 1")
+		os.Exit(2)
+	}
 	out := bufio.NewWriter(os.Stdout)
 	defer out.Flush()
 	pieces := newPieces()
 	fmt.Fprintln(out, *pieces)
 	ch := make(chan *BoardField, 1024)
-	go newSolver(pieces, ch).solve(runtime.GOMAXPROCS(0))
+	go newSolver(pieces, ch).solve(*numberofcpus)
 	cnt := 0
 	for bf := range ch {
-		if bf == nil {
-			// all solver terminated
-			break
-		}
 		cnt++
 		fmt.Fprintln(out, "Solution ", cnt)
 		fmt.Fprintln(out, bf)
