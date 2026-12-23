@@ -327,6 +327,7 @@ const kNotLastColumn = 0x7f7f7f7f7f7f7f7f
 const kBar = 0
 const kPlus = 5
 const kPlusBit = kNumberOfPieces - 1
+const kVerticalBar = 1<<(kUsedShift+kBar) | 0x101010101
 
 // When all squares before this one are filled, the rest is looked up. Smaller
 // values need more memory for the table, but are not faster. Larger values make
@@ -353,7 +354,7 @@ var clearedBit = [6]uint64{
 }
 
 // placements by first empty square and state of the squares next to it
-type placements [kBoardHeight * kBoardWidth][256][]uint64
+type placements [kBoardHeight * kBoardWidth][64][]uint64
 
 type completion struct {
 	board atomic.Uint64
@@ -361,14 +362,14 @@ type completion struct {
 }
 
 type solver struct {
-	all, flatBar placements // flatBar has only the horizontal bar
-	completions  []completion
-	ch           chan *BoardField
+	all         placements
+	completions []completion
+	ch          chan *BoardField
 }
 
 // search is a partly filled board
 type search struct {
-	tab         *placements
+	banned      uint64 // placement that is not allowed
 	board, used uint64
 	placed      [kNumberOfPieces]uint64
 }
@@ -384,8 +385,10 @@ func pieceBit(idx int) int {
 	return idx
 }
 
+// neighbourhood returns the state of 6 squares next to the first empty one: 2 to
+// the right and 4 in the next row.
 func neighbourhood(rel uint64) uint64 {
-	return rel>>1&7 | rel>>6&31<<3
+	return rel>>1&3 | rel>>6&15<<2
 }
 
 func newSolver(pieces *[kNumberOfPieces]piece, ch chan *BoardField) *solver {
@@ -407,9 +410,6 @@ func newSolver(pieces *[kNumberOfPieces]piece, ch chan *BoardField) *solver {
 						}
 						m := mask | 1<<uint(kUsedShift+pieceBit(idx))
 						s.all[first][n] = append(s.all[first][n], m)
-						if idx != kBar || op.h == 1 {
-							s.flatBar[first][n] = append(s.flatBar[first][n], m)
-						}
 					}
 				}
 			}
@@ -507,8 +507,8 @@ func (s *solver) fill(st *search, board, used uint64, cut uint, depth int, split
 		cut = 64
 	}
 	rel := board >> first & kSquares
-	for _, m := range st.tab[first][neighbourhood(rel)] {
-		if m&(rel|used) != 0 {
+	for _, m := range s.all[first][neighbourhood(rel)] {
+		if m&(rel|used) != 0 || m == st.banned {
 			continue
 		}
 		mask := m & kSquares << first
@@ -540,9 +540,9 @@ func (s *solver) solve(workers int) {
 	// (1,1) is left out, because it encloses the corner.
 	var tasks []search
 	for _, c := range []position{{1, 2}, {1, 3}, {2, 3}, {2, 2}, {3, 3}} {
-		st := search{tab: &s.all}
+		st := search{}
 		if c.x == c.y {
-			st.tab = &s.flatBar
+			st.banned = kVerticalBar
 		}
 		center := uint(c.x*kBoardWidth + c.y)
 		plus := uint64(1)<<center | 1<<(center-1) | 1<<(center+1) |
