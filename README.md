@@ -7,13 +7,17 @@ It takes quite some time to find a solution, and I was so annoyed that you just 
 
 The key to a fast algorithm seems to be to detect „dead ends“ of the search path tree as early as possible, that is, partly filled boards that don’t lead to any solution, so that you can skip large amounts of search paths. A typical case are small enclosures (for instance a single square), that none of the left pieces fit into.
 
-I ended up with a modified flood fill algorithm, that starts at a corner, fills that corner with each of the pieces, and then recursively fills all the border squares of the piece with other pieces and so on. This is done by keeping a queue of squares that must be filled next. This way, if putting a piece on the board creates an enclosure, in which none of the left pieces fits into, a part of the enclosure will be border squares of the just added piece and will be queued to be filled. So the enclosure is expected to be detected relatively early, depending on the queue size.
+The board is stored as a 64 bit integer, one bit per square. The search always fills the first empty square (row by row) with each of the unused pieces in each orientation, and goes back if there is no piece that fits, or if a placement encloses a single empty square. The placements are prepared in advance for every square, so that one AND operation tells if all squares are free and the piece is unused.
 
-Since every solution exists in 8 equivalent orientations (4 rotations x 2 transpositions) I also added conditions for the pieces filling the four corner squares in order to skip all equivalent orientations.
+Since every solution exists in 8 equivalent orientations (4 rotations x 2 transpositions), the plus-shaped piece is placed first, and only with its center in one eighth of the board. If the center is on the diagonal, two equivalent orientations are left, and only the one with a horizontal bar piece is searched.
 
-My single-threaded C++ implementation found all possible solutions (16146) in 22 minutes on a 2.6 GHz CPU, compiled with g++ 4.4.3 and -O3.
+When a bit more than the upper half of the board is filled, the same remaining shapes show up again and again. So for each of them all sets of pieces that can fill it are calculated only once and kept in a table. The search only continues if the unused pieces are in that table.
 
-This is my implementation in Go, that can find solutions concurrently (see -d option). It can find all solutions in under two minutes on a 12 core system.
+The search is split into many small tasks, that are distributed to all CPU cores (see -j option).
+
+My first single-threaded C++ implementation, that used a queue of border squares, found all possible solutions (16146) in 22 minutes on a 2.6 GHz CPU, compiled with g++ 4.4.3 and -O3.
+
+The same algorithm in Go needed 2 minutes on a 4 core system (8 minutes of CPU time). The current version finds all solutions in less than 0.2 seconds on the same system.
 
 I am very interested in even faster algorithms or hints how I can further improve my algorithm, so please comment!
 

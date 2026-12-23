@@ -1,17 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"flag"
 	"fmt"
+	"math/bits"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
-var concurdepth = flag.Int("d", -1, "enable concurrency in given recursion depth")
 var stopcount = flag.Int("c", 0, "stop after that many solutions")
-var numberofcpus = flag.Int("j", 1, "how many CPU cores to be used")
+var numberofcpus = flag.Int("j", runtime.NumCPU(), "how many CPU cores to be used")
 
 const kPieceMaxSize = 5
 const kBoardHeight = 8
@@ -84,9 +87,9 @@ var pieces_init = [...]pieceField{
 
 const kNumberOfPieces = len(pieces_init)
 
-///////////////////////////////
+// /////////////////////////////
 // position
-///////////////////////////////
+// /////////////////////////////
 type position struct {
 	x, y int
 }
@@ -108,9 +111,9 @@ func (p positions) Less(i, j int) bool {
 	return false
 }
 
-///////////////////////////////
+// /////////////////////////////
 // orientedPiece
-///////////////////////////////
+// /////////////////////////////
 type orientedPiece struct {
 	h, w         int
 	body, border positions
@@ -180,15 +183,6 @@ func newOrientedPiece(p pieceField) orientedPiece {
 	return op
 }
 
-func (op *orientedPiece) copy() *orientedPiece {
-	new_op := *op
-	new_op.body = make(positions, len(op.body))
-	copy(new_op.body, op.body)
-	new_op.border = make(positions, len(op.border))
-	copy(new_op.border, op.border)
-	return &new_op
-}
-
 func (op *orientedPiece) equals(rhs *orientedPiece) bool {
 	if len(op.body) != len(rhs.body) ||
 		op.h != rhs.h || op.w != rhs.w {
@@ -232,13 +226,12 @@ func (op *orientedPiece) mirror() orientedPiece {
 	return mirrored
 }
 
-///////////////////////////////
+// /////////////////////////////
 // piece
-///////////////////////////////
+// /////////////////////////////
 type piece struct {
-	ops  []orientedPiece
-	id   pieceID
-	used bool
+	ops []orientedPiece
+	id  pieceID
 }
 
 func (p piece) String() string {
@@ -280,15 +273,6 @@ func newPiece(p pieceField, id pieceID) *piece {
 	return &new_piece
 }
 
-func (p *piece) copy() *piece {
-	new_piece := piece{id: p.id, used: p.used}
-	new_piece.ops = make([]orientedPiece, len(p.ops))
-	for i := range new_piece.ops {
-		new_piece.ops[i] = *p.ops[i].copy()
-	}
-	return &new_piece
-}
-
 func (p *piece) matches(op *orientedPiece) bool {
 	for i := range p.ops {
 		if p.ops[i].equals(op) {
@@ -298,9 +282,9 @@ func (p *piece) matches(op *orientedPiece) bool {
 	return false
 }
 
-///////////////////////////////
+// /////////////////////////////
 // BoardField
-///////////////////////////////
+// /////////////////////////////
 type BoardField [kBoardHeight][kBoardWidth]pieceID
 
 // String returns the game board as a string.
@@ -324,169 +308,298 @@ func (bf *BoardField) getRune(x, y int) rune {
 }
 
 ///////////////////////////////
-// board
+// solver
 ///////////////////////////////
-type board struct {
-	f      BoardField
-	pieces [kNumberOfPieces]piece
-	queue  positions
-	pos    int
-	ch     chan *BoardField
-	depth  int
-	wg     sync.WaitGroup
+
+// The board is a uint64, bit 8*x+y is set if that square is filled. The search
+// always fills the first empty square, so a placement can be stored relative to
+// that square: bits 0-39 are the squares of the piece, bits 40-52 tell which
+// piece it is. One AND then checks for free squares and an unused piece at once.
+const kUsedShift = 40
+const kSquares = 1<<kUsedShift - 1
+const kFull = ^uint64(0)
+
+const kNotFirstColumn = 0xfefefefefefefefe
+const kNotLastColumn = 0x7f7f7f7f7f7f7f7f
+
+// The plus is placed up front, so it gets the last bit and the completion sets
+// only need the bits of the other pieces.
+const kBar = 0
+const kPlus = 5
+const kPlusBit = kNumberOfPieces - 1
+
+// When all squares before this one are filled, the rest is looked up. Smaller
+// values shift work from the search to the completion table.
+const kCutSquare = 36
+
+// Number of pieces placed before the search is split into tasks.
+const kSplitDepth = 4
+
+// The completion table must have more slots than there are reachable boards, or
+// complete never ends. These are 290252 with kCutSquare = 36.
+const kTableBits = 19
+
+// pieceSets is a set of piece sets: bit n is set if the pieces in the bits of n
+// are in it.
+type pieceSets [1 << (kNumberOfPieces - 1) / 64]uint64
+
+var noSets = new(pieceSets)
+
+// clearedBit[i] selects the numbers below 64 that have bit i cleared
+var clearedBit = [6]uint64{
+	0x5555555555555555, 0x3333333333333333, 0x0f0f0f0f0f0f0f0f,
+	0x00ff00ff00ff00ff, 0x0000ffff0000ffff, 0x00000000ffffffff,
 }
 
-// newBoard returns an empty board of the specified width and height.
-func newBoard(pieces *[kNumberOfPieces]piece, ch chan *BoardField) *board {
-	new_board := board{pieces: *pieces, ch: ch}
-	return &new_board
+// placements by first empty square and state of the squares next to it
+type placements [kBoardHeight * kBoardWidth][256][]uint64
+
+type completion struct {
+	board atomic.Uint64
+	sets  atomic.Pointer[pieceSets]
 }
 
-func (b *board) copy() *board {
-	new_board := *b
-	for i := range new_board.pieces {
-		new_board.pieces[i] = *b.pieces[i].copy()
+type solver struct {
+	all, flatBar placements // flatBar has only the horizontal bar
+	completions  []completion
+	ch           chan *BoardField
+}
+
+// search is a partly filled board
+type search struct {
+	tab         *placements
+	board, used uint64
+	placed      [kNumberOfPieces]uint64
+}
+
+// pieceBit swaps the plus with the last piece, and is its own inverse.
+func pieceBit(idx int) int {
+	switch idx {
+	case kPlus:
+		return kPlusBit
+	case kPlusBit:
+		return kPlus
 	}
-	// don't copy queue
-	return &new_board
+	return idx
 }
 
-func (b *board) set(x, y int, op *orientedPiece, id pieceID) {
-	for _, p := range op.body {
-		b.f[p.x+x][p.y+y] = id
-	}
+func neighbourhood(rel uint64) uint64 {
+	return rel>>1&7 | rel>>6&31<<3
 }
 
-func (b *board) checkCorners() bool {
-	// corner fields have additional conditions to skip equivalent solutions:
-	// upper left must be smallest, and upper right must by smaller than lower left
-	if b.f[0][0] < pieceID(kNumberOfPieces-2) &&
-		b.f[0][kBoardWidth-1] < pieceID(kNumberOfPieces) &&
-		(b.f[0][kBoardWidth-1] == 0 || b.f[0][kBoardWidth-1] > b.f[0][0]) &&
-		(b.f[kBoardHeight-1][0] == 0 || b.f[kBoardHeight-1][0] > b.f[0][kBoardWidth-1]) &&
-		(b.f[kBoardHeight-1][kBoardWidth-1] == 0 || b.f[kBoardHeight-1][kBoardWidth-1] > b.f[0][0]) {
-		return true
-	}
-	return false
-}
-
-func (b *board) fillWithPiece(x, y, p_idx, q_idx int) {
-	piece := &b.pieces[p_idx]
-	// iterate over all oriented pieces
-	for i := range piece.ops {
-		op := &piece.ops[i]
-		// iterate over all body blocks as possible offsets
-	OffsetLoop:
-		for _, offset := range op.body {
-			p := position{x - offset.x, y - offset.y}
-			old_q_len := len(b.queue)
-			if p.x < 0 || p.y < 0 || p.x+op.h > kBoardHeight || p.y+op.w > kBoardWidth {
-				continue OffsetLoop
-			}
-			// piece is inside board
-			for _, p2 := range op.body {
-				if b.f[p.x+p2.x][p.y+p2.y] != 0 {
-					// block is not free, try next offset
-					continue OffsetLoop
+func newSolver(pieces *[kNumberOfPieces]piece, ch chan *BoardField) *solver {
+	s := &solver{ch: ch, completions: make([]completion, 1<<kTableBits)}
+	for idx := range pieces {
+		for i := range pieces[idx].ops {
+			op := &pieces[idx].ops[i]
+			for x := 0; x+op.h <= kBoardHeight; x++ {
+				for y := 0; y+op.w <= kBoardWidth; y++ {
+					var mask uint64
+					for _, p := range op.body {
+						mask |= 1 << uint((x+p.x)*kBoardWidth+y+p.y)
+					}
+					first := bits.TrailingZeros64(mask)
+					mask >>= uint(first)
+					for n := range s.all[first] {
+						if neighbourhood(mask)&uint64(n) != 0 {
+							continue
+						}
+						m := mask | 1<<uint(kUsedShift+pieceBit(idx))
+						s.all[first][n] = append(s.all[first][n], m)
+						if idx != kBar || op.h == 1 {
+							s.flatBar[first][n] = append(s.flatBar[first][n], m)
+						}
+					}
 				}
 			}
-			// every block free, insert piece into board now
-			b.set(p.x, p.y, op, piece.id)
-			// insert free border blocks into fill queue
-			for i := range op.border {
-				p2 := position{op.border[i].x + p.x, op.border[i].y + p.y}
-				if p2.x >= 0 && p2.x < kBoardHeight && p2.y >= 0 && p2.y < kBoardWidth &&
-					b.f[p2.x][p2.y] == 0 {
-					b.queue = append(b.queue, p2)
-				}
-			}
-			if b.checkCorners() {
-				if b.depth == kNumberOfPieces-1 {
-					// solution found
-					bf := b.f
-					b.ch <- &bf
-				} else {
-					b.depth++
-					b.fillPositions(q_idx)
-					b.depth--
-				}
-			}
-			b.set(p.x, p.y, op, 0)
-			b.queue = b.queue[0:old_q_len]
 		}
 	}
+	s.completions[tableIndex(kFull)].board.Store(kFull)
+	s.completions[tableIndex(kFull)].sets.Store(&pieceSets{1})
+	return s
 }
 
-func (b *board) fillPositions(q_idx int) {
-	var seed position
-	for i := q_idx; i < len(b.queue); i++ {
-		seed = b.queue[i]
-		if b.f[seed.x][seed.y] == 0 {
-			q_idx = i + 1
+// hasHole tells if there is a single enclosed empty square.
+func hasHole(board uint64) bool {
+	free := ^board
+	return free&^(free<<8|free>>8|free<<1&kNotFirstColumn|free>>1&kNotLastColumn) != 0
+}
+
+func tableIndex(board uint64) uint64 {
+	return board * 0x9e3779b97f4a7c15 >> (64 - kTableBits)
+}
+
+// complete returns all sets of pieces that can fill the rest of the board. The
+// results are shared by all workers. Two of them may compute the same entry at
+// the same time, which is harmless, since they get the same result.
+func (s *solver) complete(board uint64) *pieceSets {
+	i := tableIndex(board)
+	for {
+		b := s.completions[i].board.Load()
+		if b == board {
+			if sets := s.completions[i].sets.Load(); sets != nil {
+				return sets
+			}
 			break
 		}
+		if b == 0 {
+			break
+		}
+		i = (i + 1) % (1 << kTableBits)
 	}
-	// we have a free seed now
-	// rotate over all pieces
-	for i := range b.pieces {
-		if b.pieces[i].used {
+	sets := noSets
+	first := uint(bits.TrailingZeros64(^board)) % 64
+	rel := board >> first & kSquares
+	for _, m := range s.all[first][neighbourhood(rel)] {
+		b := board | m&kSquares<<first
+		if m&(rel|1<<(kUsedShift+kPlusBit)) != 0 || hasHole(b) {
 			continue
 		}
-		b.pieces[i].used = true
-		if b.depth == *concurdepth {
-			// spawn goroutines at this level
-			new_board := b.copy()
-			new_board.queue = make(positions, len(b.queue)-q_idx)
-			copy(new_board.queue, b.queue[q_idx:])
-			// make copies of i and seed for local scope
-			i := i
-			seed := seed
-			b.wg.Add(1)
-			go func() {
-				defer b.wg.Done()
-				new_board.fillWithPiece(seed.x, seed.y, i, 0)
-			}()
-		} else {
-			b.fillWithPiece(seed.x, seed.y, i, q_idx)
+		rest := s.complete(b)
+		if rest == noSets {
+			continue
 		}
-		b.pieces[i].used = false
+		if sets == noSets {
+			sets = new(pieceSets)
+		}
+		// add this piece to all sets that don't have it yet
+		bit := uint(bits.TrailingZeros64(m >> kUsedShift))
+		if bit < 6 {
+			for j, w := range rest {
+				sets[j] |= w & clearedBit[bit] << (1 << bit)
+			}
+		} else {
+			for j, w := range rest {
+				if j>>(bit-6)&1 == 0 {
+					sets[j|1<<(bit-6)] |= w
+				}
+			}
+		}
+	}
+	for !s.completions[i].board.CompareAndSwap(0, board) && s.completions[i].board.Load() != board {
+		i = (i + 1) % (1 << kTableBits)
+	}
+	s.completions[i].sets.Store(sets)
+	return sets
+}
+
+// fill fills the board from the first empty square on. After depth pieces the
+// search is handed to split instead, if there is one.
+func (s *solver) fill(st *search, board, used uint64, cut uint, depth int, split func(search)) {
+	if board == kFull {
+		s.ch <- st.boardField()
+		return
+	}
+	if depth == 0 && split != nil {
+		task := *st
+		task.board, task.used = board, used
+		split(task)
+		return
+	}
+	first := uint(bits.TrailingZeros64(^board)) % 64
+	if first >= cut {
+		unused := ^used >> kUsedShift & (1<<kPlusBit - 1)
+		if s.complete(board)[unused/64]>>(unused%64)&1 == 0 {
+			return
+		}
+		// there is a solution, search the rest to get it
+		cut = 64
+	}
+	rel := board >> first & kSquares
+	for _, m := range st.tab[first][neighbourhood(rel)] {
+		if m&(rel|used) != 0 {
+			continue
+		}
+		mask := m & kSquares << first
+		if hasHole(board | mask) {
+			continue
+		}
+		piece := m &^ kSquares
+		st.placed[bits.TrailingZeros64(piece>>kUsedShift)%kNumberOfPieces] = mask
+		s.fill(st, board|mask, used|piece, cut, depth-1, split)
 	}
 }
 
-func (b *board) fill() {
-	b.queue = positions{position{0, 0}}
-	go func() {
-		b.fillPositions(0)
-		b.wg.Wait()
-		b.ch <- nil
-	}()
+func (st *search) boardField() *BoardField {
+	var bf BoardField
+	for bit, mask := range st.placed {
+		for ; mask != 0; mask &= mask - 1 {
+			i := bits.TrailingZeros64(mask)
+			bf[i/kBoardWidth][i%kBoardWidth] = pieceID(pieceBit(bit) + 1)
+		}
+	}
+	return &bf
 }
 
-///////////////////////////////
+// solve sends all solutions to the channel, and nil when it is done.
+func (s *solver) solve(workers int) {
+	// Every solution has 8 equivalent orientations. They are skipped by keeping
+	// the center of the plus in one eighth of the board. On the diagonal two
+	// orientations are left, one of them has a horizontal and one a vertical bar.
+	// (1,1) is left out, because it encloses the corner.
+	var tasks []search
+	for _, c := range []position{{1, 2}, {1, 3}, {2, 3}, {2, 2}, {3, 3}} {
+		st := search{tab: &s.all}
+		if c.x == c.y {
+			st.tab = &s.flatBar
+		}
+		center := uint(c.x*kBoardWidth + c.y)
+		plus := uint64(1)<<center | 1<<(center-1) | 1<<(center+1) |
+			1<<(center-kBoardWidth) | 1<<(center+kBoardWidth)
+		st.placed[kPlusBit] = plus
+		s.fill(&st, plus, 1<<(kUsedShift+kPlusBit), kCutSquare, kSplitDepth-1, func(t search) {
+			tasks = append(tasks, t)
+		})
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				n := int(next.Add(1)) - 1
+				if n >= len(tasks) {
+					return
+				}
+				t := tasks[n]
+				s.fill(&t, t.board, t.used, kCutSquare, 0, nil)
+			}
+		}()
+	}
+	wg.Wait()
+	s.ch <- nil
+}
+
+// /////////////////////////////
 // Main
-///////////////////////////////
+// /////////////////////////////
+func newPieces() *[kNumberOfPieces]piece {
+	var pieces [kNumberOfPieces]piece
+	for i := range pieces_init {
+		pieces[i] = *newPiece(pieces_init[i], pieceID(i+1))
+	}
+	return &pieces
+}
+
 func main() {
 	flag.Parse()
 	runtime.GOMAXPROCS(*numberofcpus)
-	var pieces [kNumberOfPieces]piece
-	for i := range pieces_init {
-		id := pieceID(i + 1)
-		pieces[i] = *newPiece(pieces_init[i], id)
-	}
-	fmt.Println(pieces)
-	var ch = make(chan *BoardField)
-	b := newBoard(&pieces, ch)
-	b.fill()
+	out := bufio.NewWriter(os.Stdout)
+	defer out.Flush()
+	pieces := newPieces()
+	fmt.Fprintln(out, *pieces)
+	ch := make(chan *BoardField, 1024)
+	go newSolver(pieces, ch).solve(runtime.GOMAXPROCS(0))
 	cnt := 0
-	for {
-		bf := <-ch
+	for bf := range ch {
 		if bf == nil {
 			// all solver terminated
 			break
 		}
 		cnt++
-		fmt.Println("Solution ", cnt)
-		fmt.Println(bf)
+		fmt.Fprintln(out, "Solution ", cnt)
+		fmt.Fprintln(out, bf)
 		if cnt == *stopcount {
 			break
 		}
