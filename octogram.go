@@ -328,16 +328,16 @@ const kBar = 0
 const kPlus = 5
 const kPlusBit = kNumberOfPieces - 1
 
-// When all squares before this one are filled, the rest is looked up. Smaller
-// values shift work from the search to the completion table.
-const kCutSquare = 36
+// When all squares before this one are filled, the rest is looked up. Half of the
+// board needs the fewest search steps in total.
+const kCutSquare = kBoardHeight * kBoardWidth / 2
 
 // Number of pieces placed before the search is split into tasks.
 const kSplitDepth = 4
 
 // The completion table must have more slots than there are reachable boards, or
-// complete never ends. These are 290252 with kCutSquare = 36.
-const kTableBits = 19
+// complete never ends. With kCutSquare = 32 there are 583565.
+const kTableBits = 20
 
 // pieceSets is a set of piece sets: bit n is set if the pieces in the bits of n
 // are in it.
